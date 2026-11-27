@@ -17,13 +17,14 @@ echo "✓ Installed → $DEST"
 if [ ! -f "$ENV_FILE" ]; then
   cat > "$ENV_FILE" <<'EOF'
 # see-balance config
-# Get your key at: https://platform.deepseek.com/api_keys
-DEEPSEEK_API_KEY=sk-your-key-here
+# DeepSeek reads DEEP_SEEK_API_KEY from ~/Dev/.env.
+# Optional fallback in this file:
+# DEEPSEEK_API_KEY=sk-your-key-here
 
 # Optional proxy (if needed for API access)
 # HTTPS_PROXY=http://127.0.0.1:7890
 EOF
-  echo "✓ Created config → $ENV_FILE  (edit to add your DEEPSEEK_API_KEY)"
+  echo "✓ Created config → $ENV_FILE"
 else
   echo "✓ Config already exists → $ENV_FILE"
 fi

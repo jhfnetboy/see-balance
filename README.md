@@ -1,6 +1,6 @@
 # see-balance
 
-查看 DeepSeek / Codex / Claude Code / Grok (xAI) / OpenCode (Anthropic API key) 五个 AI provider 的余额和用量。
+查看 DeepSeek / Codex / Claude Code / Grok (xAI) / Gemini (Antigravity) / Mistral Vibe 的余额和用量。
 
 ## 安装
 
@@ -18,32 +18,30 @@ bash install.sh
 编辑 `~/.see-balance.env`：
 
 ```bash
-DEEPSEEK_API_KEY=sk-your-key-here
 # 可选：手动指定 XAI_API_KEY
 # XAI_API_KEY=xai-your-key-here
-# 可选：查 opencode 那个 Anthropic key 的过期时间
-# ANTHROPIC_ADMIN_KEY=sk-ant-admin-your-key-here
 # 可选：有事在等你时发 Slack（见「Slack 提醒」）
 # SLACK_WEBHOOK_URL=https://hooks.slack.com/...
 # SEE_BALANCE_SLACK_DELAY=60
 # 可选：另一台机器的 Codex 额度（见「远程 Codex」）。token 留在那台机器上。
 # SEE_BALANCE_CODEX_REMOTE=jason@100.107.243.106
+# 可选：固定 Antigravity 额度对应的 Google 账号
+# SEE_BALANCE_GEMINI_ACCOUNT=you@example.com
+# 可选：已开通的 Mistral 组织额度（也可写在 ~/Dev/.env）
+# MISTRAL_API_KEY=your-key-here
 
 # 如需代理（VPN 场景）：
 # HTTPS_PROXY=http://127.0.0.1:7890
 ```
 
-- **DeepSeek key**：[platform.deepseek.com/api_keys](https://platform.deepseek.com/api_keys)
+- **DeepSeek key**：在 `~/Dev/.env` 里设置 `DEEP_SEEK_API_KEY`。进程环境变量优先，`~/.see-balance.env` 是备用配置。这三个位置也都支持 `DEEPSEEK_API_KEY`。密钥可在 [DeepSeek 开放平台](https://platform.deepseek.com/api_keys) 创建。
 - **Codex**：自动读取 `~/.codex/auth.json`（运行 `codex login` 生成）。另一台机器的额度见「远程 Codex」。
 - **Claude Code**：自动读取 macOS Keychain（`claude /login` 登录后自动写入）；Keychain 条目缺失或为空时回退到 `~/.claude/.credentials.json`（遵循 `CLAUDE_CONFIG_DIR`）
 - **Grok (xAI)**：自动读取 `~/.grok/auth.json`（运行 `grok` / `grok login` 生成）或 `XAI_API_KEY`，直连 `cli-chat-proxy.grok.com` 查询：
   - **主周池**（Chat · Imagine · Voice · Build）：7d 使用百分比、进度与重置倒计时；
   - **Grok Bot 池**（Bot / Cursor 独立周额度）：独立周额度不占用主池；支持在 `~/.see-balance.env` 配置 `CURSOR_SESSION_TOKEN` 同步实测用量。
-- **OpenCode (Anthropic)**：自动读取 opencode 的 `~/.local/share/opencode/auth.json`（`opencode auth login` 生成，遵循 `XDG_DATA_HOME`）里的 `anthropic` 条目：
-  - **API key**：用 `GET api.anthropic.com/v1/models` 验 key 是否可用（不耗 token）；Anthropic 没有给普通 API key 查余额的接口，余额请到 [console.anthropic.com](https://console.anthropic.com/settings/billing) 看；
-  - **花费**：从 opencode 本地库 `opencode.db` 只读累加 Anthropic 回复记下的 cost / tokens，显示今天 / 近 7 天 / 近 30 天（只算这台机器上 opencode 的用量，同一个 key 在别处的消耗不在内）；
-  - **过期时间（可选）**：在 `~/.see-balance.env` 里加 `ANTHROPIC_ADMIN_KEY=sk-ant-admin...`（[Console → Admin keys](https://platform.claude.com/settings/admin-keys) 创建，需要组织 admin 权限），就会用 Admin API 按 key 的前后缀对上这个 key，显示名称和到期时间，离过期不足 7 天时标 ⚠。普通 API key 查不了自己的过期时间；
-  - 用 Claude 订阅（OAuth）登录的，额度和 Claude Code 共用，只显示本地花费估算。
+- **Gemini (Antigravity)**：运行 `agy` 登录 Google 账户。读取 [Antigravity CLI 状态栏](https://antigravity.google/docs/cli/statusline) 提供的 Gemini 5h / 7d 额度。`SEE_BALANCE_GEMINI_ACCOUNT` 用来校验登录邮箱。
+- **Mistral**：按进程环境、`~/.see-balance.env`、`~/Dev/.env` 的顺序读取 `MISTRAL_API_KEY`。凭据需有组织用量读取权限。通过 [Mistral Billing API](https://docs.mistral.ai/api/endpoint/beta/billing) 显示 API 和 Vibe Code 各自的月额度，并纳入半小时采样。
 
 ## 远程 Codex
 
@@ -83,6 +81,27 @@ python3 ~/bin/provider_balance.py --uninstall-hooks  # 关掉会话提醒
 ```
 
 `--watch` 在终端里运行时支持快捷键：**`p`** 显示/隐藏宠物，**`s`** 切换宠物（猫 / 兔子 / 小熊），**`t`** 在「用量」和「会话」两页之间切换，**`r`** 立即刷新，**`q`** 退出；有新版本时还有 **`u`** / **`k`** / **`n`**（见下）。
+
+## 每半小时用量统计
+
+macOS 上运行一次 `see --usage-install`，即可让 launchd 在每小时的整点和半点查询额度，无需保持 `see` 窗口打开。没有配置 `see` alias 时，可以用 `python3 ~/bin/provider_balance.py --usage-install`。
+
+- 快照存到 `~/.see-balance/usage/samples.sqlite3`，每天首次运行时将昨天的 Markdown 表格写到同目录的 `YYYY-MM-DD.md`。
+- `see --usage-report` 显示最近五个本地小时（含当前小时）的剩余额度百分比，每格取该小时最近一次成功采样。使用 `see --usage-report yesterday` 或 `see --usage-report 2026-11-26` 查看昨天或指定日期的用量增量。
+- 按电脑本地时间划分半小时。Codex（含已配置的远程账号）、Claude 和 Grok 显示各个额度窗口增加的百分点。DeepSeek 显示人民币余额净下降。额度重置、接口失败、休眠或离线造成的缺测会在表格中标出。
+
+开始采样前没有固定间隔的记录，首日报表可能不完整。每天 `23:30–24:00` 的用量需要次日零点的读数。
+
+可在 `~/.see-balance/usage/sources.json` 里添加远程 Claude 和 Codex 来源。每个来源单独成列，`label` 应保持唯一。主机需能用 SSH 公钥无交互登录，且主机密钥已受信任。Docker 容器需要有 `python3`，以及可由指定容器用户读取的 Claude 登录凭据。
+
+```json
+[
+  {"label": "Mini Codex", "host": "mac-mini", "provider": "codex"},
+  {"label": "容器 Claude", "host": "other-mini", "provider": "claude", "container": "dev-account", "user": "dev", "docker": "/usr/local/bin/docker"}
+]
+```
+
+每次采样都会重新读取这份配置。远端使用自己的凭据查额度，SSH 只返回用量和额度重置时间。后台采样失败的来源会留空，诊断见 `~/.see-balance/usage/launchd-error.log`。
 
 ## 会话提醒
 
@@ -333,6 +352,7 @@ python3 ~/bin/provider_balance.py --version   # 看当前版本
 
 | 版本 | 内容 |
 |---|---|
+| 1.9.1 | 支持从 `~/Dev/.env` 读取 DeepSeek API 密钥，移除 OpenCode 查询和显示 |
 | 1.9.0 | 远程 Codex 额度：`SEE_BALANCE_CODEX_REMOTE` 经 ssh 在那台机器上查 wham/usage，token 不拷到本机；完整视图和紧凑视图各加一块。没设则和以前一样 |
 | 1.8.0 | 宠物轮播工作中的会话：用量页有 Claude Code / Grok 会话在跑工具、思考或等子 agent 时，宠物敲键盘，气泡每 4 秒换一个会话，显示项目、标题和在做什么 |
 | 1.7.0 | Slack 提醒：`--watch` 发现有事等你超过 60 秒（`SEE_BALANCE_SLACK_DELAY` 可改）就用 Incoming Webhook（`SLACK_WEBHOOK_URL`）发一条，只写谁在等、等哪一类，不带问题、命令和提醒正文；每条只发一次；`--slack-test` 测试 webhook |

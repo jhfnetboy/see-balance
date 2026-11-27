@@ -6,7 +6,8 @@ see-balance — query usage/balance for AI providers.
   Codex       : GET  chatgpt.com/backend-api/wham/usage       (~/.codex/auth.json; optional remote via ssh)
   Claude      : GET  api.anthropic.com/api/oauth/usage        (Keychain OAuth)
   Grok (xAI)  : GET  cli-chat-proxy.grok.com/v1/billing       (~/.grok/auth.json or XAI_API_KEY)
-  OpenCode    : GET  api.anthropic.com/v1/models + local opencode.db spend  (opencode auth.json)
+  Gemini      : Antigravity CLI quota status
+  Mistral     : GET  api.mistral.ai/v1/billing/budget          (MISTRAL_API_KEY)
 
 Usage:
   python3 provider_balance.py                  # one-shot, human-readable
@@ -14,6 +15,9 @@ Usage:
   python3 provider_balance.py --watch 15       # refresh every 15 min
   python3 provider_balance.py --compact        # one-line per provider
   python3 provider_balance.py --json           # raw JSON
+  python3 provider_balance.py --usage-install  # start macOS background usage sampling
+  python3 provider_balance.py --usage-report   # show remaining quota for the latest five hours
+  python3 provider_balance.py --usage-report YYYY-MM-DD  # show the daily usage report
   python3 provider_balance.py --no-pet         # hide the Claude pet (or SEE_BALANCE_PET=0)
   python3 provider_balance.py --pet-demo       # preview every pet mood, no API calls
   python3 provider_balance.py --sessions       # print the live session table once, no API calls
@@ -29,6 +33,7 @@ Usage:
   u installs a downloaded update and restarts, q quits.
 
 Config:
+  ~/Dev/.env          — DEEP_SEEK_API_KEY (or DEEPSEEK_API_KEY)
   ~/.see-balance.env   — put DEEPSEEK_API_KEY, XAI_API_KEY, SEE_BALANCE_SESSIONS, SLACK_WEBHOOK_URL, SEE_BALANCE_CODEX_REMOTE, and proxy settings here
   State cached at:     ~/.see-balance/state.json
 
@@ -36,8 +41,8 @@ No secrets ever leave this machine. A remote Codex access token is read and sent
 """
 
 import base64, hashlib, http.client, io, json, math, os, random, re, select, shlex, shutil, signal, socket, ssl, stat, subprocess, sys, tempfile, threading, time, unicodedata
-from contextlib import redirect_stdout
-from datetime import datetime, timezone
+from contextlib import closing, redirect_stdout
+from datetime import date, datetime, time as day_time, timedelta, timezone
 from pathlib import Path
 from urllib.request import Request, urlopen
 from urllib.error import URLError, HTTPError
@@ -46,11 +51,12 @@ try:
 except ImportError:
     termios = tty = None
 
-__version__ = "1.9.0"   # 自动更新拿上游 main 上的这个号比新旧：要推给用户的改动记得调大
+__version__ = "1.9.1"   # 自动更新拿上游 main 上的这个号比新旧：要推给用户的改动记得调大
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
 STATE_FILE = Path(os.environ.get("SEE_BALANCE_STATE") or (Path.home() / ".see-balance" / "state.json"))   # 可用 SEE_BALANCE_STATE 覆盖（测试/多账号）
 ENV_FILE   = Path.home() / ".see-balance.env"
+DEV_ENV_FILE = Path.home() / "Dev" / ".env"
 
 # ── Proxy ─────────────────────────────────────────────────────────────────────
 _PROXY_URL = (os.environ.get("HTTPS_PROXY")
@@ -122,17 +128,32 @@ def http_post(url, headers=None, body=None):
 # ── Config helpers ────────────────────────────────────────────────────────────
 
 def load_env_key():
-    """Load DEEPSEEK_API_KEY from env → ~/.see-balance.env."""
-    key = os.environ.get("DEEPSEEK_API_KEY", "")
-    if key and key.startswith("sk-"):
-        return key.strip('"').strip("'")
-    if ENV_FILE.exists():
-        for line in ENV_FILE.read_text().splitlines():
-            line = line.strip()
-            if line.startswith("DEEPSEEK_API_KEY="):
-                val = line.split("=", 1)[1].strip().strip('"').strip("'")
-                if val and val.startswith("sk-"):
-                    return val
+    """Load a DeepSeek key from the environment, ~/Dev/.env, or ~/.see-balance.env."""
+    names = ("DEEP_SEEK_API_KEY", "DEEPSEEK_API_KEY")
+    for name in names:
+        key = os.environ.get(name, "").strip().strip('"').strip("'")
+        if key.startswith("sk-") and key != "sk-your-key-here":
+            return key
+
+    for path in (DEV_ENV_FILE, ENV_FILE):
+        try:
+            lines = path.read_text().splitlines()
+        except (OSError, UnicodeError):
+            continue
+        keys = {}
+        for line in lines:
+            match = re.fullmatch(r"\s*(?:export\s+)?(DEEP_?SEEK_API_KEY)\s*=\s*(.*)", line)
+            if not match:
+                continue
+            try:
+                values = shlex.split(match[2], comments=True)
+            except ValueError:
+                continue
+            keys[match[1]] = values[0] if len(values) == 1 else ""
+        for name in names:
+            key = keys.get(name, "")
+            if key.startswith("sk-") and key != "sk-your-key-here":
+                return key
     return ""
 
 def load_env_grok_key():
@@ -149,20 +170,6 @@ def load_env_grok_key():
                     val = line.split("=", 1)[1].strip().strip('"').strip("'")
                     if val:
                         return val
-    return ""
-
-def load_env_anthropic_admin_key():
-    """Load ANTHROPIC_ADMIN_KEY from env → ~/.see-balance.env（查 opencode 那个 key 的过期时间用，可选）。"""
-    val = os.environ.get("ANTHROPIC_ADMIN_KEY", "")
-    if val:
-        return val.strip('"').strip("'")
-    if ENV_FILE.exists():
-        for line in ENV_FILE.read_text().splitlines():
-            line = line.strip()
-            if line.startswith("ANTHROPIC_ADMIN_KEY="):
-                val = line.split("=", 1)[1].strip().strip('"').strip("'")
-                if val:
-                    return val
     return ""
 
 def load_env_grok_bot_token():
@@ -627,7 +634,8 @@ def parse_reset(value):
 
 def fetch_deepseek():
     key = load_env_key()
-    if not key: return {"error": "no DEEPSEEK_API_KEY (set in ~/.see-balance.env)"}
+    if not key:
+        return {"error": "no DeepSeek API key (set DEEP_SEEK_API_KEY in ~/Dev/.env or DEEPSEEK_API_KEY in ~/.see-balance.env)"}
 
     status, obj = http_get("https://api.deepseek.com/user/balance",
                            headers={"Authorization": f"Bearer {key}"})
@@ -837,34 +845,36 @@ def _claude_account_email():
     except (OSError, ValueError, AttributeError):
         return None
 
-def _parse_claude_oauth(raw):
+def _read_claude_store(creds):
     try:
-        oauth = (json.loads(raw) or {}).get("claudeAiOauth") or {}
-    except (json.JSONDecodeError, AttributeError):
+        if creds.get("file"):
+            with open(creds["file"]) as f:
+                outer = json.load(f)
+        else:
+            out = _security(["find-generic-password", "-s", "Claude Code-credentials",
+                             "-a", creds["account"], "-w"])
+            if not out or out.returncode != 0:
+                return None
+            outer = json.loads(out.stdout)
+    except (OSError, ValueError):
         return None
-    if not isinstance(oauth, dict):
+    return outer if isinstance(outer, dict) else None
+
+def _read_claude_oauth(creds):
+    outer = _read_claude_store(creds)
+    oauth = outer.get("claudeAiOauth") if outer else None
+    if not isinstance(oauth, dict) or not oauth.get("accessToken") or not oauth.get("refreshToken"):
         return None
-    if not oauth.get("accessToken") or not oauth.get("refreshToken"):
-        return None
-    return oauth
+    return {**creds, "oauth": oauth}
 
 def _read_claude_creds():
     # Keychain 优先；条目缺失或为空（如 SSH 登录 / 迁移后的机器）时回退到 ~/.claude/.credentials.json
     account = _claude_keychain_account()
     if account:
-        out = _security(["find-generic-password", "-s", "Claude Code-credentials",
-                         "-a", account, "-w"])
-        if out and out.returncode == 0:
-            oauth = _parse_claude_oauth(out.stdout.strip())
-            if oauth: return {"account": account, "oauth": oauth}
-    path = _claude_creds_file()
-    try:
-        with open(path) as f:
-            oauth = _parse_claude_oauth(f.read())
-    except (OSError, ValueError):   # ValueError：文件被写到一半、截断在多字节字符中间
-        return None
-    if not oauth: return None
-    return {"file": path, "oauth": oauth}
+        creds = _read_claude_oauth({"account": account})
+        if creds:
+            return creds
+    return _read_claude_oauth({"file": _claude_creds_file()})
 
 def _probe_claude(token):
     status, obj = http_get(
@@ -884,37 +894,57 @@ def _probe_claude(token):
                 "reset_at": parse_reset(d.get("resets_at"))}
     return {"plan": None, "five_hour": w("five_hour"), "weekly": w("seven_day")}, "ok"
 
-def _refresh_claude_oauth(refresh_token):
+def _refresh_claude_oauth(oauth):
+    body = {"grant_type": "refresh_token", "refresh_token": oauth["refreshToken"],
+            "client_id": oauth.get("clientId") or CLAUDE_OAUTH_CLIENT_ID}
+    scopes = oauth.get("scopes")
+    if isinstance(scopes, list) and scopes and all(isinstance(scope, str) for scope in scopes):
+        body["scope"] = " ".join(scopes)
     status, obj = http_post(
         "https://platform.claude.com/v1/oauth/token",
-        headers={"Content-Type": "application/json"},
-        body={"grant_type": "refresh_token", "refresh_token": refresh_token,
-              "client_id": CLAUDE_OAUTH_CLIENT_ID})
-    if status != 200 or not isinstance(obj, dict): return None
-    if not obj.get("access_token"): return None
-    expires_in = obj.get("expires_in") or 28800
-    return {"access_token":  obj["access_token"],
-            "refresh_token": obj.get("refresh_token", refresh_token),
-            "expires_at":    int((time.time() + expires_in) * 1000)}
+        headers={"Content-Type": "application/json", "Accept": "application/json",
+                 "User-Agent": f"see-balance/{__version__}"},
+        body=body)
+    if status != 200:
+        if isinstance(obj, dict) and obj.get("error") == "invalid_grant":
+            return None, "Claude 登录已失效，请运行 claude auth login"
+        if status == 0:
+            return None, "Claude 凭据刷新连接失败"
+        return None, f"Claude 凭据刷新失败 (HTTP {status})"
+    if not isinstance(obj, dict) or not isinstance(obj.get("access_token"), str) or not obj["access_token"]:
+        return None, "Claude 凭据刷新响应缺少 access token"
+    now = time.time()
+    updated = {"accessToken": obj["access_token"],
+               "refreshToken": obj.get("refresh_token") or oauth["refreshToken"],
+               "expiresAt": int((now + (obj.get("expires_in") or 28800)) * 1000)}
+    if isinstance(obj.get("refresh_token_expires_in"), (int, float)):
+        updated["refreshTokenExpiresAt"] = int((now + obj["refresh_token_expires_in"]) * 1000)
+    if isinstance(obj.get("scope"), str):
+        updated["scopes"] = obj["scope"].split()
+    return updated, None
 
-def _write_claude_creds(creds, oauth):
-    if creds.get("file"):
-        # 保留文件里 claudeAiOauth 以外的字段，原子替换并保持 0600。
-        # 读不到或解析失败（可能正被 Claude Code 改写）就放弃写回，绝不拿空对象覆盖。
-        path  = creds["file"]
-        outer = None
-        for attempt in range(3):   # 读到半截多半是 Claude Code 正在改写，稍等重试
-            try:
-                with open(path) as f: outer = json.load(f)
+def _write_claude_creds(creds, updated):
+    path = creds.get("file")
+    outer = _read_claude_store(creds)
+    if path:
+        for _ in range(2):   # 文件可能正被 Claude Code 写到一半
+            if outer is not None:
                 break
-            except (OSError, ValueError):   # ValueError 涵盖 JSONDecodeError 和读到半截多字节字符的 UnicodeDecodeError
-                if attempt < 2: time.sleep(0.2)
-        if not isinstance(outer, dict):
-            return False
-        outer["claudeAiOauth"] = oauth
+            time.sleep(0.2)
+            outer = _read_claude_store(creds)
+    if outer is None:
+        return False
+    oauth = outer.get("claudeAiOauth")
+    if not isinstance(oauth, dict) or any(
+        oauth.get(key) != creds["oauth"][key] for key in ("accessToken", "refreshToken")
+    ):
+        return False   # Claude Code 已换过凭据，避免覆盖新登录
+    outer["claudeAiOauth"] = {**oauth, **updated}
+
+    if path:
         tmp = None
         try:
-            # mkstemp：每个进程一个唯一临时文件，权限固定 0600，并发刷新互不踩
+            # 原子替换凭据文件，权限保持 0600
             fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".credentials.", suffix=".tmp")
             with os.fdopen(fd, "w") as f: json.dump(outer, f)
             os.replace(tmp, path)
@@ -924,7 +954,7 @@ def _write_claude_creds(creds, oauth):
                 try: os.unlink(tmp)
                 except OSError: pass
             return False
-    payload = json.dumps({"claudeAiOauth": oauth})
+    payload = json.dumps(outer)
     out = _security(["add-generic-password", "-U",
                      "-s", "Claude Code-credentials", "-a", creds["account"], "-w", payload])
     return bool(out and out.returncode == 0)
@@ -951,28 +981,31 @@ def _fetch_claude_usage():
     oauth = creds["oauth"]
     usage, err = _probe_claude(oauth["accessToken"])
     if usage: return usage
-    if err and "403" in err:
+    if err == "http 403":
         return {"error": "scope missing — re-login: claude /login"}
-    if err: last_err = err
+    if err != "http 401":
+        return {"error": err or last_err}
 
-    refreshed = _refresh_claude_oauth(oauth["refreshToken"])
-    if refreshed:
-        new_oauth = dict(oauth)
-        new_oauth["accessToken"]  = refreshed["access_token"]
-        new_oauth["refreshToken"] = refreshed["refresh_token"]
-        new_oauth["expiresAt"]    = refreshed["expires_at"]
-        saved = _write_claude_creds(creds, new_oauth)
-        unsaved = "token 已刷新但未能写回凭据，如遇登录失效请 claude /login"
-        usage, err = _probe_claude(refreshed["access_token"])
-        if usage:
-            if not saved:   # 新 token 只在本进程内存里；旧 refresh token 若已作废，下次就得重新登录
-                usage["warning"] = unsaved
-            return usage
-        if err:   last_err = err
-        if not saved:   # 查询也失败时同样要提示，否则看起来只是一次网络错误
-            last_err = f"{last_err}；{unsaved}"
+    refreshed, refresh_err = _refresh_claude_oauth(oauth)
+    saved = refreshed and _write_claude_creds(creds, refreshed)
+    if not saved:
+        # Claude Code 可能已经刷新并写回，直接用它写入的 token 重试。
+        latest = _read_claude_creds()
+        if latest and latest["oauth"]["accessToken"] != oauth["accessToken"]:
+            usage, err = _probe_claude(latest["oauth"]["accessToken"])
+            if usage or err != "http 401":
+                return usage or {"error": err}
+    if not refreshed:
+        return {"error": refresh_err}
 
-    return {"error": last_err}
+    usage, err = _probe_claude(refreshed["accessToken"])
+    if saved:
+        return usage or {"error": err}
+    unsaved = "token 已刷新但未能写回凭据，如遇登录失效请 claude auth login"
+    if usage:
+        usage["warning"] = unsaved
+        return usage
+    return {"error": f"{err}；{unsaved}"}
 
 # ── Grok (xAI) ────────────────────────────────────────────────────────────────
 
@@ -1181,111 +1214,6 @@ def fetch_grok():
 
     return {"error": err or "auth failed"}
 
-# ── OpenCode（Anthropic API key）────────────────────────────────────────────
-#
-# Anthropic 没有给普通 API key 查余额的接口：这里只验 key 是否还能用（GET /v1/models，不耗 token），
-# 花了多少从 opencode 自己的本地库里按消息累加（opencode 每条回复都记了 cost 和 tokens）。
-
-OPENCODE_DATA_DIR = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share")) / "opencode"
-
-def _opencode_auth():
-    try:
-        with open(OPENCODE_DATA_DIR / "auth.json") as f:
-            entry = json.load(f).get("anthropic")
-    except (OSError, ValueError, AttributeError):
-        return None
-    return entry if isinstance(entry, dict) else None
-
-def _opencode_spend(now=None):
-    """opencode 本地库里 anthropic 回复的花费：今天 / 近 7 天 / 近 30 天。读不了返回 None。"""
-    import sqlite3
-    db = OPENCODE_DATA_DIR / "opencode.db"
-    if not db.exists():
-        return None
-    now       = now or time.time()
-    day_start = datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-    spans     = {"today": day_start, "7d": now - 7 * 86400, "30d": now - 30 * 86400}
-    try:
-        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
-        try:
-            rows = conn.execute(
-                "SELECT time_created, json_extract(data, '$.cost'),"
-                " json_extract(data, '$.tokens.input'), json_extract(data, '$.tokens.output'), json_extract(data, '$.tokens.reasoning'),"
-                " json_extract(data, '$.tokens.cache.read'), json_extract(data, '$.tokens.cache.write')"
-                " FROM message WHERE time_created >= ?"
-                " AND json_extract(data, '$.role') = 'assistant'"
-                " AND json_extract(data, '$.providerID') = 'anthropic'",
-                (int(spans["30d"] * 1000),)).fetchall()
-        finally:
-            conn.close()
-    except sqlite3.Error:
-        return None
-    out = {k: {"cost": 0.0, "tokens": 0, "msgs": 0} for k in spans}
-    for ts_ms, cost, *toks in rows:
-        for k, start in spans.items():
-            if (ts_ms or 0) / 1000 >= start:
-                out[k]["cost"]   += float(cost or 0)
-                out[k]["tokens"] += sum(int(t or 0) for t in toks)
-                out[k]["msgs"]   += 1
-    for v in out.values():
-        v["cost"] = round(v["cost"], 4)
-    return out
-
-OPENCODE_KEY_EXPIRY_WARN_SEC = 7 * 86400   # key 离过期不足此时长就提醒
-
-def _anthropic_key_info(key, admin_key):
-    """用 Admin API 列出组织里的 key，按 partial_key_hint（如 sk-ant-api03-R2D...igAA）对上这个 key。"""
-    after = None
-    for _ in range(10):   # 最多翻 10 页（1000 个 key）
-        url = "https://api.anthropic.com/v1/organizations/api_keys?limit=100" + (f"&after_id={after}" if after else "")
-        status, obj = http_get(url, headers={"x-api-key": admin_key, "anthropic-version": "2023-06-01"})
-        if status != 200 or not isinstance(obj, dict):
-            err = obj.get("_transport_error") if isinstance(obj, dict) and obj.get("_transport_error") else f"http {status}"
-            return None, f"Admin API 查询失败：{err}"
-        for k in obj.get("data") or []:
-            head, sep, tail = (k.get("partial_key_hint") or "").partition("...")
-            if sep and key.startswith(head) and key.endswith(tail):
-                return k, None
-        if not obj.get("has_more") or not obj.get("last_id"):
-            break
-        after = obj["last_id"]
-    return None, "Admin API 里没找到这个 key（是不是别的组织的？）"
-
-def fetch_opencode():
-    auth = _opencode_auth()
-    if not auth:
-        return {"error": "no anthropic auth in opencode (run `opencode auth login`)"}
-    out = {"spend": _opencode_spend()}
-    if auth.get("type") == "oauth":
-        out["auth"] = "Claude 订阅 (OAuth)"
-        out["note"] = "走的是 Claude 订阅，额度和上面的 Claude Code 共用"
-        return out
-    key = auth.get("key") or ""
-    if not key:
-        return {"error": "opencode anthropic auth has no key"}
-    out["auth"] = f"API key …{key[-4:]}"
-    status, obj = http_get("https://api.anthropic.com/v1/models?limit=1",
-                           headers={"x-api-key": key, "anthropic-version": "2023-06-01"})
-    if status == 200:
-        out["key_ok"] = True
-    elif status in (401, 403):
-        out["key_ok"] = False
-        out["warning"] = f"key 无效或已停用 (http {status})"
-    else:
-        err = obj.get("_transport_error") if isinstance(obj, dict) and obj.get("_transport_error") else f"http {status}"
-        out["warning"] = f"key 校验失败：{err}"
-    admin_key = load_env_anthropic_admin_key()
-    if admin_key:
-        info, err = _anthropic_key_info(key, admin_key)
-        if info:
-            out["key_name"]   = info.get("name")
-            out["key_status"] = info.get("status")
-            out["expires_at"] = parse_reset(info.get("expires_at"))   # None = 永不过期
-            out["expiry_known"] = True
-        else:
-            out["expiry_error"] = err
-    return out
-
 # ── Render ────────────────────────────────────────────────────────────────────
 
 # ── 跨订阅调度建议 ───────────────────────────────────────────────────────────
@@ -1430,7 +1358,7 @@ def dispatch_advice(data, now=None, hist=None):
     return lines
 
 
-def render_all(ds, cx, cl, gr, prev_snap, today_bl: dict, hist=None, oc=None, codex_remote=None):
+def render_all(ds, cx, cl, gr, prev_snap, today_bl: dict, hist=None, codex_remote=None, subscriptions=None):
     now   = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     lines = [f"══════════  Provider Balance  •  {now}  ══════════", ""]
 
@@ -1550,10 +1478,7 @@ def render_all(ds, cx, cl, gr, prev_snap, today_bl: dict, hist=None, oc=None, co
             lines.append(f"     on-demand   ${gr['on_demand_used']:.2f} / ${gr.get('on_demand_cap', 0):.2f}")
     lines.append("")
 
-    if oc is not None:
-        lines += opencode_lines(oc)
-        lines.append("")
-
+    lines.extend(subscription_lines(subscriptions or {}))
     advice = dispatch_advice({"codex": cx, "claude": cl, "grok": gr}, hist=hist)
     if advice:
         lines.append("  🧭 调度建议")
@@ -1561,47 +1486,6 @@ def render_all(ds, cx, cl, gr, prev_snap, today_bl: dict, hist=None, oc=None, co
         lines.append("")
     lines.append("═" * 54)
     return "\n".join(lines)
-
-def _fmt_tokens(n):
-    return f"{n / 1e6:.1f}M" if n >= 1e6 else f"{n / 1e3:.0f}k" if n >= 1e3 else str(n)
-
-def opencode_expiry_text(oc, now=None):
-    """key 过期时间：配了 ANTHROPIC_ADMIN_KEY 才有；没配返回 None。"""
-    if oc.get("expiry_error"):
-        return f"— ({oc['expiry_error']})"
-    if not oc.get("expiry_known"):
-        return None
-    name = f"「{oc['key_name']}」" if oc.get("key_name") else ""
-    if oc.get("key_status") not in (None, "active"):
-        return f"⚠ {name}状态 {oc['key_status']}"
-    ts = oc.get("expires_at")
-    if not ts:
-        return f"{name}永不过期"
-    left = ts - (now or time.time())
-    when = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
-    if left <= 0:
-        return f"⚠ {name}已于 {when} 过期"
-    flag = "⚠ " if left < OPENCODE_KEY_EXPIRY_WARN_SEC else ""
-    return f"{flag}{name}{when}（还剩 {fmt_countdown(left)}）"
-
-def opencode_lines(oc):
-    lines = ["  ⚪ OpenCode (Anthropic)"]
-    if "error" in oc:
-        return lines + [f"     ⚠ {oc['error']}"]
-    status = {True: " ✓ 可用", False: " ✗ 不可用"}.get(oc.get("key_ok"), "")
-    lines.append(f"     auth        {oc.get('auth', '?')}{status}")
-    if oc.get("warning"): lines.append(f"     ⚠ {oc['warning']}")
-    exp = opencode_expiry_text(oc)
-    if exp: lines.append(f"     expires     {exp}")
-    sp = oc.get("spend")
-    if sp:
-        lines.append("     spent       " + "   ".join(
-            f"{lbl} ${sp[k]['cost']:.2f} ({_fmt_tokens(sp[k]['tokens'])} tok)"
-            for k, lbl in (("today", "今天"), ("7d", "7天"), ("30d", "30天"))))
-    else:
-        lines.append("     spent       — (读不到 opencode 本地库)")
-    lines.append("     note        " + (oc.get("note") or "按 opencode 本地记录估算；余额请到 console.anthropic.com 查看"))
-    return lines
 
 def _print_codex_remote_compact(item):
     """紧凑行，样子跟 CX 一样，但不走历史速率 / 当日基线。"""
@@ -1691,22 +1575,9 @@ def render_compact(data, prev_snap, today_bl: dict, hist=None):
         if pkey == "codex":
             for item in data.get("codex_remote") or []:
                 _print_codex_remote_compact(item)
-
-    oc = data.get("opencode")
-    if oc is not None:
-        if "error" in oc:
-            print(f"OC ⚠ {oc['error']}")
-        else:
-            sp    = oc.get("spend") or {}
-            parts = [f"OC [{oc.get('auth', '?')}]"]
-            if sp:
-                parts.append(f"today ${sp['today']['cost']:.2f}  7d ${sp['7d']['cost']:.2f}  30d ${sp['30d']['cost']:.2f}")
-            exp = opencode_expiry_text(oc)
-            if exp:
-                parts.append(f"expires {exp}")
-            if oc.get("warning"):
-                parts.append(f"⚠ {oc['warning']}")
-            print("  ".join(parts))
+    for line in subscription_lines(data):
+        if line:
+            print(line.strip())
 
 # ── Pet（Claude 用量宠物）─────────────────────────────────────────────────────
 #
@@ -5276,6 +5147,169 @@ def show_sessions():
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 
+SUBSCRIPTION_WINDOWS = {
+    "gemini": ("Gemini (Antigravity)", (("five_hour", "Gemini 5h"), ("weekly", "Gemini 7d"))),
+    "mistral": ("Mistral", (("api_monthly", "Mistral API 月额度"), ("monthly", "Mistral Vibe 月额度"))),
+}
+
+
+def subscription_setting(name, *fallback_paths):
+    if value := os.environ.get(name, "").strip():
+        return value
+    for path in (ENV_FILE, *fallback_paths):
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError):
+            continue
+        for line in lines:
+            match = re.fullmatch(rf"\s*(?:export\s+)?{name}\s*=\s*(.*)", line)
+            if match:
+                try:
+                    values = shlex.split(match[1], comments=True)
+                except ValueError:
+                    continue
+                if len(values) == 1 and values[0]:
+                    return values[0]
+    return ""
+
+
+def gemini_statusline(data, expected):
+    account = data.get("email")
+    if not isinstance(account, str) or not account:
+        return None
+    if expected and account.casefold() != expected.casefold():
+        return {"error": f"请在 agy 登录 {expected}，当前账户为 {account}"}
+    quota = data.get("quota")
+    if not isinstance(quota, dict):
+        return None
+    result = {"account": account, "plan": data.get("plan_tier")}
+    for window, bucket in (("five_hour", "gemini-5h"), ("weekly", "gemini-weekly")):
+        entry = quota.get(bucket)
+        if not isinstance(entry, dict) or entry.get("disabled"):
+            continue
+        reading = usage_reading(entry.get("remaining_fraction"), parse_reset(entry.get("reset_time")))
+        if reading and 0 <= reading[0] <= 1:
+            result[window] = {"pct": round((1 - reading[0]) * 100, 2), "reset_at": reading[1]}
+    return result if "five_hour" in result or "weekly" in result else None
+
+
+def fetch_gemini():
+    """Read the official Antigravity status line without submitting a prompt."""
+    expected = subscription_setting("SEE_BALANCE_GEMINI_ACCOUNT")
+    agy = shutil.which("agy")
+    if not agy:
+        candidate = Path.home() / ".local" / "bin" / "agy"
+        if os.access(candidate, os.X_OK):
+            agy = str(candidate)
+    if not agy or termios is None:
+        return {"status": "需要已登录的 Antigravity CLI（agy）"}
+
+    import fcntl
+    import struct
+
+    account_seen = False
+    try:
+        with tempfile.TemporaryDirectory(prefix="see-agy-") as folder:
+            snapshot = Path(folder) / "status.json"
+            settings = json.dumps({"statusLine": {
+                "type": "command", "enabled": True, "command": "/bin/cat > " + shlex.quote(str(snapshot)),
+            }})
+            master, slave = os.openpty()
+            try:
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 28, 100, 0, 0))
+                proc = subprocess.Popen([agy, "--settings", settings], cwd=folder,
+                                        stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
+                                        env={**os.environ, "TERM": "xterm-256color"})
+            except BaseException:
+                os.close(master)
+                raise
+            finally:
+                os.close(slave)
+            try:
+                deadline = time.monotonic() + 12
+                while proc.poll() is None and time.monotonic() < deadline:
+                    if select.select([master], [], [], 0.25)[0]:
+                        try:
+                            if not os.read(master, 65536):
+                                break
+                        except OSError:
+                            break
+                    try:
+                        data = json.loads(snapshot.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        continue
+                    if not isinstance(data, dict):
+                        continue
+                    account_seen = account_seen or bool(data.get("email"))
+                    if result := gemini_statusline(data, expected):
+                        return result
+            finally:
+                os.close(master)
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+    except OSError:
+        return {"error": "Antigravity CLI 启动失败"}
+    if account_seen:
+        return {"error": "Antigravity 已登录，但状态栏未返回 Gemini 额度"}
+    return {"status": f"请在 agy 登录 {expected}" if expected else "请在 agy 登录 Google 账户"}
+
+
+def fetch_mistral():
+    key = subscription_setting("MISTRAL_API_KEY", DEV_ENV_FILE)
+    if not key or key == "your-key-here":
+        return {"status": "待配置 MISTRAL_API_KEY"}
+    status, data = http_get("https://api.mistral.ai/v1/billing/budget",
+                            headers={"Authorization": f"Bearer {key}"})
+    if status != 200:
+        detail = "，需要可读取组织用量的凭据" if status in (401, 403) else ""
+        return {"error": f"额度查询失败 (HTTP {status}){detail}" if status else "额度查询连接失败"}
+    if not isinstance(data, dict):
+        return {"error": "额度查询返回格式异常"}
+    windows = {}
+    for field, window in (("api_budget", "api_monthly"), ("vibe_budget", "monthly")):
+        budget = data.get(field)
+        if not isinstance(budget, dict):
+            continue
+        allowance = usage_reading(budget.get("initial_budget"))
+        used = usage_reading(budget.get("usage_percentage"), parse_reset(budget.get("reset_at")))
+        if allowance and allowance[0] > 0 and used is not None:
+            windows[window] = {
+                "pct": min(100.0, max(0.0, used[0])), "reset_at": used[1],
+                "initial_budget": allowance[0], "currency": budget.get("currency"),
+            }
+    return windows or {"status": "当前账户无可用的 Mistral 月额度"}
+
+
+def subscription_lines(data):
+    lines = []
+    for provider, (title, windows) in SUBSCRIPTION_WINDOWS.items():
+        if provider not in data:
+            continue
+        item = data[provider]
+        lines.append(f"  {title}" + (f" · {item['account']}" if item.get("account") else ""))
+        if item.get("plan"):
+            lines.append(f"     套餐  {item['plan']}")
+        if item.get("error") or item.get("status"):
+            lines.append(f"     {item.get('error') or item['status']}")
+        for window, label in windows:
+            if quota := item.get(window):
+                remaining = 100 - quota["pct"]
+                amount = ""
+                if quota.get("currency") and quota.get("initial_budget"):
+                    total = quota["initial_budget"]
+                    amount = f" ({quota['currency']} {total * remaining / 100:.2f} / {total:.2f})"
+                lines.append(f"     {label}  剩余 {remaining:.1f}%{amount}  ·  已用 {window_pct_bar(quota)}")
+            elif provider == "mistral" and not (item.get("error") or item.get("status")):
+                lines.append(f"     {label}  —")
+        lines.append("")
+    return lines
+
+
 def collect(update=True):
     data = {
         "ts":       int(time.time()),
@@ -5283,7 +5317,8 @@ def collect(update=True):
         "codex":    fetch_codex(),
         "claude":   fetch_claude(),
         "grok":     fetch_grok(),
-        "opencode": fetch_opencode(),
+        "gemini":   fetch_gemini(),
+        "mistral":  fetch_mistral(),
     }
     # 未设置 SEE_BALANCE_CODEX_REMOTE 时不写这个字段，json / 状态文件都和以前一样。
     # --watch 的动画拍不调用 collect（只在刷新时调用）；60 秒缓存盖住短间隔和连按 r。
@@ -5294,11 +5329,332 @@ def collect(update=True):
         data["update"] = check_update(load_state().get("update"))
     return data
 
+USAGE_INTERVAL = 30 * 60
+USAGE_MAX_DELAY = 5 * 60
+USAGE_LABEL = "com.see-balance.usage"
+USAGE_COLUMNS = (
+    ("codex", "five_hour", "Codex 5h"),
+    ("codex", "weekly", "Codex 7d"),
+    ("claude", "five_hour", "Claude 5h"),
+    ("claude", "weekly", "Claude 7d"),
+    ("grok", "main_weekly", "Grok 主周池"),
+    ("grok", "bot_weekly", "Grok Bot 周池"),
+) + tuple((provider, window, label) for provider, (_, windows) in SUBSCRIPTION_WINDOWS.items()
+          for window, label in windows)
+USAGE_REMOTE_WINDOWS = {"codex": ("five_hour", "weekly"), "claude": ("five_hour", "weekly")}
+
+
+def usage_database(folder):
+    import sqlite3
+
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    db = sqlite3.connect(folder / "samples.sqlite3")
+    with db:
+        db.execute("""CREATE TABLE IF NOT EXISTS samples (
+            slot INTEGER PRIMARY KEY, observed INTEGER NOT NULL, readings TEXT NOT NULL
+        )""")
+    return closing(db)
+
+
+def usage_reading(value, reset=None):
+    try:
+        value = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(value):
+        return None
+    return [value, reset if type(reset) is int else None]
+
+
+def usage_readings(data):
+    """Keep only numeric quota readings, reset times, and configured host labels."""
+    readings = {}
+
+    def record(label, value, reset=None):
+        reading = usage_reading(value, reset)
+        if reading is not None:
+            readings[label] = reading
+
+    def quota(label, provider, window):
+        if "error" in provider:
+            return
+        limits = provider.get(window) or {}
+        record(label, limits.get("pct"), limits.get("reset_at"))
+
+    record("DeepSeek (CNY)", data["deepseek"].get("cny_left"))
+    for provider, window, label in USAGE_COLUMNS:
+        quota(label, data.get(provider, {}), window)
+    for remote in data.get("codex_remote", ()):
+        for window, duration in (("five_hour", "5h"), ("weekly", "7d")):
+            quota(f"Codex {remote['label']} {duration}", remote, window)
+    return readings
+
+
+def usage_sources(folder):
+    path = folder / "sources.json"
+    try:
+        sources = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    if not isinstance(sources, list):
+        raise ValueError(f"{path} 必须是 JSON 数组")
+    labels = set()
+    for index, source in enumerate(sources, 1):
+        if not isinstance(source, dict):
+            raise ValueError(f"{path} 第 {index} 项必须是对象")
+        host, label, provider = (source.get(key) for key in ("host", "label", "provider"))
+        container = source.get("container")
+        docker = source.get("docker", "docker")
+        user = source.get("user")
+        if not (isinstance(host, str) and re.fullmatch(r"[\w.@:-]+", host) and not host.startswith("-")
+                and isinstance(label, str) and re.fullmatch(r"[\w .-]{1,64}", label) and label.strip()
+                and label not in labels and isinstance(provider, str) and provider in USAGE_REMOTE_WINDOWS
+                and (container is None or isinstance(container, str) and re.fullmatch(r"\w[\w.-]*", container))
+                and (user is None or container and isinstance(user, str) and re.fullmatch(r"[\w.-]+", user))
+                and isinstance(docker, str) and re.fullmatch(r"(?:/[\w.-]+)*/?[\w.-]+", docker)
+                and not docker.startswith("-")):
+            raise ValueError(f"{path} 第 {index} 项的主机、标签、服务或容器设置无效")
+        labels.add(label)
+    return sources
+
+
+def usage_remote_probe(provider):
+    fetch = {"codex": fetch_codex, "claude": fetch_claude}[provider]
+    data = fetch()
+    return {
+        window: usage_reading(limits.get("pct"), limits.get("reset_at"))
+        for window in USAGE_REMOTE_WINDOWS[provider]
+        if (limits := data.get(window))
+    }
+
+
+def usage_fetch_source(source, script):
+    provider = source["provider"]
+    label = source["label"]
+    columns = dict(zip(USAGE_REMOTE_WINDOWS[provider], (f"{label} 5h", f"{label} 7d")))
+    readings = dict.fromkeys(columns.values())
+    command = ["python3", "-", "--usage-remote-probe", provider]
+    if container := source.get("container"):
+        docker = [source.get("docker", "docker"), "exec", "-i"]
+        if user := source.get("user"):
+            docker += ["--user", user]
+        command[:0] = [*docker, container]
+    try:
+        proc = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=8",
+             "--", source["host"], shlex.join(command)],
+            input=script, capture_output=True, timeout=75, check=True,
+        )
+        values = json.loads(proc.stdout)
+        for window, column in columns.items():
+            reading = values.get(window)
+            if isinstance(reading, list) and len(reading) == 2:
+                readings[column] = usage_reading(*reading)
+        if not any(readings.values()):
+            print(f"see usage [{label}]: 未返回额度，请检查远程登录状态", file=sys.stderr)
+    except (OSError, subprocess.SubprocessError, ValueError, AttributeError) as exc:
+        print(f"see usage [{label}]: 远程采样失败 ({type(exc).__name__})", file=sys.stderr)
+    return readings
+
+
+def collect_usage(folder):
+    from concurrent.futures import ThreadPoolExecutor
+
+    try:
+        sources = usage_sources(folder)
+    except ValueError as exc:
+        print(f"see usage: {exc}", file=sys.stderr)
+        sources = []
+    if not sources:
+        data = collect(update=False)
+        return data["ts"], usage_readings(data)
+    script = Path(__file__).read_bytes()
+    with ThreadPoolExecutor(max_workers=min(8, len(sources) + 1)) as pool:
+        local = pool.submit(collect, update=False)
+        remotes = [pool.submit(usage_fetch_source, source, script) for source in sources]
+        data = local.result()
+        readings = usage_readings(data)
+        for remote in remotes:
+            readings.update(remote.result())
+    return data["ts"], readings
+
+
+def usage_delta(before, after, label):
+    if before is None or after is None:
+        return "—"
+    old = before[1].get(label)
+    new = after[1].get(label)
+    if old is None or new is None:
+        return "—"
+    old_value, old_reset = old
+    new_value, new_reset = new
+    if old_reset and (old_reset <= after[0] or old_reset != new_reset):
+        return "重置"
+    if label == "DeepSeek (CNY)":
+        return "余额上升" if new_value > old_value else f"{old_value - new_value:.2f}"
+    return "额度回落" if new_value < old_value else f"{new_value - old_value:.1f}"
+
+
+def usage_samples(db, start, end):
+    return {
+        slot: (observed, json.loads(readings))
+        for slot, observed, readings in db.execute(
+            "SELECT slot, observed, readings FROM samples WHERE slot BETWEEN ? AND ?", (start, end)
+        )
+    }
+
+
+def usage_recent_report(db, now):
+    hour = 60 * 60
+    newest = int(now.replace(minute=0, second=0, microsecond=0).timestamp())
+    hours = range(newest - 4 * hour, newest + hour, hour)
+    cutoff = int(now.timestamp())
+    samples = usage_samples(db, hours.start, cutoff)
+    labels = [label for _, _, label in USAGE_COLUMNS]
+    labels += sorted({label for _, readings in samples.values() for label in readings}
+                     - set(labels) - {"DeepSeek (CNY)"})
+    offsets = {datetime.fromtimestamp(start).astimezone().utcoffset() for start in hours}
+    hour_format = "%m-%d %H:00" if len(offsets) == 1 else "%m-%d %H:00 %z"
+    headings = [datetime.fromtimestamp(start).astimezone().strftime(hour_format) for start in hours]
+    balances = {start: {} for start in hours}
+    for _, (observed, readings) in sorted(samples.items()):
+        start = hours.start + ((observed - hours.start) // hour) * hour
+        if start in balances and observed <= cutoff:
+            balances[start].update({label: reading[0] for label, reading in readings.items()
+                                    if reading is not None})
+    lines = [
+        "# see 剩余额度 · 最近五小时",
+        "",
+        "本地时间，含当前小时。每格取该小时最近一次成功采样。「—」表示该小时没有可用读数。",
+        "",
+        "| 账户 / 额度窗口 | " + " | ".join(headings) + " |",
+        "| --- | " + " | ".join(["---:"] * len(hours)) + " |",
+    ]
+    for label in labels:
+        values = [balances[start].get(label) for start in hours]
+        cells = ["—" if value is None else f"{100 - value:.1f}%" for value in values]
+        lines.append("| " + " | ".join([label, *cells]) + " |")
+    return "\n".join(lines) + "\n"
+
+
+def usage_report(db, day):
+    start = int(datetime.combine(day, day_time.min).timestamp())
+    end = int(datetime.combine(day + timedelta(days=1), day_time.min).timestamp())
+    samples = usage_samples(db, start, end)
+    slots = range(start, end, USAGE_INTERVAL)
+    columns = ["DeepSeek (CNY)", *(label for _, _, label in USAGE_COLUMNS)]
+    columns += sorted({label for _, readings in samples.values() for label in readings} - set(columns))
+    on_time = {slot: sample for slot, sample in samples.items() if sample[0] - slot <= USAGE_MAX_DELAY}
+    coverage = sum(slot in on_time for slot in slots)
+    recorded = sum(slot in samples for slot in slots)
+    lines = [
+        f"# see 用量日报 · {day}",
+        "",
+        f"本地时区 {datetime.fromtimestamp(start).astimezone():%Z %z}。"
+        f"按时采样 {coverage}/{len(slots)}（共记录 {recorded} 次），"
+        f"次日零点采样{'可用' if end in on_time else '缺失'}。",
+        "数值是相邻两次采样之间的估算增量。订阅列单位为百分点，DeepSeek 列为人民币余额净下降。",
+        "「—」表示缺少可用的相邻读数，晚于整点或半点 5 分钟的采样也会留空。"
+        "重置、额度回落和余额上升的区间无法计算消耗。",
+        "",
+        "| 本地时段 | " + " | ".join(columns) + " |",
+        "| " + " | ".join(["---"] * (len(columns) + 1)) + " |",
+    ]
+    for slot in slots:
+        next_slot = slot + USAGE_INTERVAL
+        start_label = datetime.fromtimestamp(slot).astimezone().strftime("%H:%M")
+        end_label = "24:00" if next_slot == end else datetime.fromtimestamp(next_slot).strftime("%H:%M")
+        if len(slots) != 48:
+            start_label += datetime.fromtimestamp(slot).astimezone().strftime(" %z")
+        values = [usage_delta(on_time.get(slot), on_time.get(next_slot), label) for label in columns]
+        lines.append("| " + " | ".join([f"{start_label}–{end_label}", *values]) + " |")
+    return "\n".join(lines) + "\n"
+
+
+def usage_tick(folder):
+    import fcntl
+
+    with usage_database(folder) as db, (folder / "sample.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        now = datetime.now()
+        slot = int(now.replace(minute=now.minute // 30 * 30, second=0, microsecond=0).timestamp())
+        yesterday = now.date() - timedelta(days=1)
+        try:
+            if db.execute("SELECT 1 FROM samples WHERE slot = ?", (slot,)).fetchone() is None:
+                observed, readings = collect_usage(folder)
+                with db:
+                    db.execute("INSERT INTO samples VALUES (?, ?, ?)",
+                               (slot, observed, json.dumps(readings)))
+        finally:
+            report = folder / f"{yesterday}.md"
+            if not report.exists():
+                _write_atomic(report, usage_report(db, yesterday))
+
+
+def install_usage_schedule(folder):
+    import plistlib
+
+    launch = "/bin/launchctl"
+    domain = f"gui/{os.getuid()}"
+    service = f"{domain}/{USAGE_LABEL}"
+    path = Path.home() / "Library" / "LaunchAgents" / f"{USAGE_LABEL}.plist"
+    config = {
+        "Label": USAGE_LABEL,
+        "ProgramArguments": [sys.executable, str(Path(__file__).resolve()), "--usage-tick"],
+        "StartCalendarInterval": [{"Minute": 0}, {"Minute": 30}],
+        "RunAtLoad": True,
+        "StandardErrorPath": str(folder.resolve() / "launchd-error.log"),
+    }
+    if os.environ.get("SEE_BALANCE_STATE"):
+        config["EnvironmentVariables"] = {"SEE_BALANCE_STATE": str(STATE_FILE.resolve())}
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    plist = plistlib.dumps(config).decode("utf-8")
+    existing = path.read_text(encoding="utf-8") if path.exists() else ""
+    loaded = subprocess.run([launch, "print", service], capture_output=True).returncode == 0
+    if loaded and existing != plist:
+        subprocess.run([launch, "bootout", service], check=True)
+        loaded = False
+    if existing != plist:
+        _write_atomic(path, plist)
+    if not loaded:
+        subprocess.run([launch, "enable", service], check=True)
+        subprocess.run([launch, "bootstrap", domain, str(path)], check=True)
+    print(f"已启用 {USAGE_LABEL}，日报目录 {folder}")
+
+
 def main():
     args        = sys.argv[1:]
     watch_mode  = "--watch" in args
     json_mode   = "--json" in args
     compact     = "--compact" in args
+
+    usage_folder = STATE_FILE.parent / "usage"
+    if "--usage-remote-probe" in args:
+        provider = args[args.index("--usage-remote-probe") + 1:]
+        if len(provider) != 1 or provider[0] not in USAGE_REMOTE_WINDOWS:
+            sys.exit("远程采样服务必须是 codex 或 claude")
+        print(json.dumps(usage_remote_probe(provider[0])))
+        return
+    if "--usage-report" in args:
+        date_args = args[args.index("--usage-report") + 1:]
+        requested = date_args[0] if date_args and not date_args[0].startswith("--") else None
+        try:
+            day = (date.today() - timedelta(days=1) if requested == "yesterday"
+                   else date.fromisoformat(requested) if requested else None)
+        except ValueError:
+            sys.exit("日期格式为 YYYY-MM-DD，也可以用 yesterday")
+        with usage_database(usage_folder) as db:
+            print(usage_report(db, day) if day else usage_recent_report(db, datetime.now()), end="")
+        return
+    if "--usage-install" in args:
+        if sys.platform != "darwin":
+            sys.exit("--usage-install 需要 macOS 的 launchd")
+        install_usage_schedule(usage_folder)
+        return
+    if "--usage-tick" in args:
+        usage_tick(usage_folder)
+        return
 
     interval_min = 30
     if watch_mode:
@@ -5831,7 +6187,7 @@ def main():
 
     def do_query(data=None):
         full      = state["full"]
-        prev_data = {k: full[k] for k in ("deepseek", "codex", "claude", "grok", "opencode") if k in full}
+        prev_data = {k: full[k] for k in ("deepseek", "codex", "claude", "grok") if k in full}
         data      = data if data is not None else collect(update_mode)
 
         # ── History（实测消耗速率的数据源）──────────────────────────────────
@@ -5906,8 +6262,8 @@ def main():
                 body = buf.getvalue().rstrip("\n")
             else:
                 body = render_all(data["deepseek"], data["codex"], data["claude"], data["grok"],
-                                  prev_data, today_bl, hist, oc=data.get("opencode"),
-                                  codex_remote=data.get("codex_remote"))
+                                  prev_data, today_bl, hist,
+                                  codex_remote=data.get("codex_remote"), subscriptions=data)
             if interactive:
                 state["body"] = body
                 paint()
