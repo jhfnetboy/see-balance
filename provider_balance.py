@@ -7,7 +7,7 @@ see-balance — query usage/balance for AI providers.
   Claude      : GET  api.anthropic.com/api/oauth/usage        (Keychain OAuth)
   Grok (xAI)  : GET  cli-chat-proxy.grok.com/v1/billing       (~/.grok/auth.json or XAI_API_KEY)
   Gemini      : Antigravity CLI quota status
-  Mistral     : GET  api.mistral.ai/v1/billing/budget          (MISTRAL_API_KEY)
+  Mistral     : GET  api.mistral.ai/v1/billing/budget          (MISTRAL_API_KEY or Vibe keychain)
 
 Usage:
   python3 provider_balance.py                  # one-shot, human-readable
@@ -51,7 +51,7 @@ try:
 except ImportError:
     termios = tty = None
 
-__version__ = "1.9.1"   # 自动更新拿上游 main 上的这个号比新旧：要推给用户的改动记得调大
+__version__ = "1.9.2"   # 自动更新拿上游 main 上的这个号比新旧：要推给用户的改动记得调大
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
 STATE_FILE = Path(os.environ.get("SEE_BALANCE_STATE") or (Path.home() / ".see-balance" / "state.json"))   # 可用 SEE_BALANCE_STATE 覆盖（测试/多账号）
@@ -5259,8 +5259,19 @@ def fetch_gemini():
     return {"status": f"请在 agy 登录 {expected}" if expected else "请在 agy 登录 Google 账户"}
 
 
+def _mistral_keychain_key():
+    """Vibe 把组织密钥放在钥匙串：服务 ai.mistral.vibe，账户 MISTRAL_API_KEY。"""
+    out = _security(["find-generic-password", "-s", "ai.mistral.vibe",
+                     "-a", "MISTRAL_API_KEY", "-w"])
+    if not out or out.returncode != 0:
+        return ""
+    return out.stdout.strip()
+
+
 def fetch_mistral():
     key = subscription_setting("MISTRAL_API_KEY", DEV_ENV_FILE)
+    if not key or key == "your-key-here":
+        key = _mistral_keychain_key()
     if not key or key == "your-key-here":
         return {"status": "待配置 MISTRAL_API_KEY"}
     status, data = http_get("https://api.mistral.ai/v1/billing/budget",

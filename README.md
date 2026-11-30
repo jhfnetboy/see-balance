@@ -27,7 +27,7 @@ bash install.sh
 # SEE_BALANCE_CODEX_REMOTE=jason@100.107.243.106
 # 可选：固定 Antigravity 额度对应的 Google 账号
 # SEE_BALANCE_GEMINI_ACCOUNT=you@example.com
-# 可选：已开通的 Mistral 组织额度（也可写在 ~/Dev/.env）
+# 可选：已开通的 Mistral 组织额度（也可写在 ~/Dev/.env；没写时用 Vibe 钥匙串里的密钥）
 # MISTRAL_API_KEY=your-key-here
 
 # 如需代理（VPN 场景）：
@@ -41,7 +41,7 @@ bash install.sh
   - **主周池**（Chat · Imagine · Voice · Build）：7d 使用百分比、进度与重置倒计时；
   - **Grok Bot 池**（Bot / Cursor 独立周额度）：独立周额度不占用主池；支持在 `~/.see-balance.env` 配置 `CURSOR_SESSION_TOKEN` 同步实测用量。
 - **Gemini (Antigravity)**：运行 `agy` 登录 Google 账户。读取 [Antigravity CLI 状态栏](https://antigravity.google/docs/cli/statusline) 提供的 Gemini 5h / 7d 额度。`SEE_BALANCE_GEMINI_ACCOUNT` 用来校验登录邮箱。
-- **Mistral**：按进程环境、`~/.see-balance.env`、`~/Dev/.env` 的顺序读取 `MISTRAL_API_KEY`。凭据需有组织用量读取权限。通过 [Mistral Billing API](https://docs.mistral.ai/api/endpoint/beta/billing) 显示 API 和 Vibe Code 各自的月额度，并纳入半小时采样。
+- **Mistral**：按进程环境、`~/.see-balance.env`、`~/Dev/.env` 的顺序读取 `MISTRAL_API_KEY`。这三处都没有时，读取 Vibe 写在 macOS 钥匙串里的同一把密钥（服务 `ai.mistral.vibe`，账户 `MISTRAL_API_KEY`）。凭据需有组织用量读取权限。通过 [Mistral Billing API](https://docs.mistral.ai/api/endpoint/beta/billing) 显示 API 和 Vibe Code 各自的月额度，并纳入半小时采样。
 
 ## 远程 Codex
 
