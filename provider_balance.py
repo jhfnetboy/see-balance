@@ -51,7 +51,7 @@ try:
 except ImportError:
     termios = tty = None
 
-__version__ = "1.9.2"   # 自动更新拿上游 main 上的这个号比新旧：要推给用户的改动记得调大
+__version__ = "1.9.3"   # 自动更新拿上游 main 上的这个号比新旧：要推给用户的改动记得调大
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
 STATE_FILE = Path(os.environ.get("SEE_BALANCE_STATE") or (Path.home() / ".see-balance" / "state.json"))   # 可用 SEE_BALANCE_STATE 覆盖（测试/多账号）
@@ -355,15 +355,65 @@ def burn_rate(hist, key, window_sec, increasing=True):
             "from": v0, "to": v1, "samples": len(seg), "since_ts": int(t0)}
 
 
+NIGHT_SHARE = 20  # 每个本地日共 100 份，凌晨到起床占 20 份
+
+
+def _schedule_bounds(day):
+    # 分别转成本地时间戳，夏令时切换日也能把夜间的份额分给实际经过的小时。
+    midnight = datetime.combine(day, day_time.min)
+    return midnight.timestamp(), midnight.replace(hour=8).timestamp(), (midnight + timedelta(days=1)).timestamp()
+
+
+def _schedule_position(ts):
+    """按本地作息累计的份数。两个时刻相减即可处理非零点重置和跨天窗口。"""
+    day = date.fromtimestamp(ts)
+    start, wake, end = _schedule_bounds(day)
+    base = day.toordinal() * 100
+    if ts < wake:
+        return base + NIGHT_SHARE * (ts - start) / (wake - start)
+    return base + NIGHT_SHARE + (100 - NIGHT_SHARE) * (ts - wake) / (end - wake)
+
+
+def _schedule_timestamp(position):
+    """从预计用尽时的累计份数反推实际时间，供倒计时使用。"""
+    ordinal, share = divmod(position, 100)
+    start, wake, end = _schedule_bounds(date.fromordinal(int(ordinal)))
+    if share < NIGHT_SHARE:
+        return start + (wake - start) * share / NIGHT_SHARE
+    return wake + (end - wake) * (share - NIGHT_SHARE) / (100 - NIGHT_SHARE)
+
+
+def schedule_fraction(reset_at, total_sec, now):
+    """窗口的应达比例。日、周额度按作息分配，5h 等短窗口仍按实际时间。"""
+    start = reset_at - total_sec
+    if now <= start:
+        return 0.0
+    if now >= reset_at:
+        return 1.0
+    if total_sec < 86400:
+        return (now - start) / total_sec
+    origin = _schedule_position(start)
+    return (_schedule_position(now) - origin) / (_schedule_position(reset_at) - origin)
+
+
 def window_avg_rate(w, window_sec):
     """窗口开始以来的平均速率（%/h）= 已用 ÷ 已过小时。窗口起点用量是 0，不需要历史样本。"""
-    if not w or w.get("pct") is None or not w.get("reset_at"):
+    now = time.time()
+    projection = pace_projection(w, window_sec, now, include_near_reset=True)
+    if not projection:
         return None
-    elapsed = window_sec - max(0.0, w["reset_at"] - time.time())
-    if elapsed < window_sec * 0.05:   # 与 pace_line 同一门槛：刚开窗时分母太小，平均值不稳
-        return None
-    hours = elapsed / 3600.0
-    return {"per_hour": float(w["pct"]) / hours, "hours": hours, "kind": "window"}
+    elapsed_frac, projected = projection
+    hours = elapsed_frac * window_sec / 3600.0
+    pct = float(w["pct"])
+    rate = {"per_hour": pct / hours, "hours": hours, "kind": "window"}
+    if window_sec >= WINDOW_AVG_MIN_SEC and rate["per_hour"] > 0.005:
+        # 实测速率保留真实小时，预测才按作息换算。
+        rate["projected"] = projected
+        origin = _schedule_position(w["reset_at"] - window_sec)
+        span = _schedule_position(w["reset_at"]) - origin
+        empty_at = _schedule_timestamp(origin + span * 100 / projected)
+        rate["exhaust_h"] = max(0.0, empty_at - now) / 3600
+    return rate
 
 
 def advice_rate(w, hist, key, window_sec):
@@ -414,7 +464,7 @@ def burn_advice(w, rate, alt_hint=None):
         return None, None
 
     ph        = rate["per_hour"]
-    exhaust_h = left / ph
+    exhaust_h = rate.get("exhaust_h", left / ph)
     if rate.get("kind") == "window":
         line = f"     实测消耗     窗口平均 +{ph:.1f}%/h（已过 {rate['hours']:.0f}h，剩余 {left:.1f}%）"
         recent = rate.get("recent")
@@ -430,11 +480,12 @@ def burn_advice(w, rate, alt_hint=None):
         return line, f"     建议         按此速率还能撑 {fmt_countdown(exhaust_h * 3600)}"
     if reset_in_h < 0.25:   # 还剩 <15 分钟，建议已无意义（马上就是新窗口）
         return line, None
-    if exhaust_h < reset_in_h:
+    projected = rate.get("projected", pct + ph * reset_in_h)
+    if projected > 100:
         tail = alt_hint if alt_hint else "建议降速或换池"
-        return line, (f"     建议         ⚠ 按此速率 {fmt_countdown(exhaust_h * 3600)} 后见底，"
+        basis = "按作息预计" if "projected" in rate else "按此速率"
+        return line, (f"     建议         ⚠ {basis} {fmt_countdown(exhaust_h * 3600)} 后见底，"
                       f"比重置早 {fmt_countdown((reset_in_h - exhaust_h) * 3600)} —— {tail}")
-    projected = min(100.0, pct + ph * reset_in_h)
     verdict   = "✓ 撑得到重置" if projected < 97 else "⚠ 刚好卡在重置前"
     return line, (f"     建议         {verdict}（还剩 {fmt_countdown(reset_in_h * 3600)}，届时约用 {projected:.0f}%）")
 
@@ -483,7 +534,8 @@ def rate_suffix(hist, pkey, key, w=None):
     text = f" ⇣+{r['per_hour']:.1f}%/h"
     pct = (w or {}).get("pct")
     if pct is not None:
-        text += f"≈{fmt_countdown((100.0 - float(pct)) / r['per_hour'] * 3600)}"
+        exhaust_h = r.get("exhaust_h", (100.0 - float(pct)) / r["per_hour"])
+        text += f"≈{fmt_countdown(exhaust_h * 3600)}"
     return text
 
 
@@ -543,20 +595,16 @@ def window_pct_bar(w):
     return f"{pct:5.1f}%  {bar}{extra}  {reset}"
 
 def today_target_line(w: dict, baseline_pct=None, fixed_daily_target=None, total_sec=7*24*3600, daily_rate=None) -> str:
-    """Third row: 进度应达 = elapsed_frac × 100% (linear schedule position right now).
-
-    Tells you where you *should* be on a straight 100% curve across total_sec.
-    Completely independent of actual usage or baseline.
-    """
+    """从窗口起点按本地作息累计目标，实际用量只用于显示差值。"""
     if not w or w.get("pct") is None or not w.get("reset_at"):
         return ""
     pct           = float(w["pct"])
-    remaining_sec = max(0.0, w["reset_at"] - time.time())
+    now = time.time()
+    remaining_sec = max(0.0, w["reset_at"] - now)
     if remaining_sec > total_sec * 0.99:
         return ""
 
-    elapsed_frac = max(0.0, (total_sec - remaining_sec) / total_sec)
-    target_now   = elapsed_frac * 100          # linear schedule: should be here right now
+    target_now = schedule_fraction(w["reset_at"], total_sec, now) * 100
     if daily_rate is None:
         daily_rate = 100.0 / (total_sec / 86400.0)
 
@@ -580,25 +628,21 @@ def today_target_line(w: dict, baseline_pct=None, fixed_daily_target=None, total
 PACE_SLOW_PCT = 75    # 预计到期用量 ≤ 此值：偏慢可加速
 PACE_FAST_PCT = 120   # 预计到期用量 > 此值：超速需节约
 
-def pace_projection(w: dict, total_sec: int):
-    """按已过时间线性推算到期用量，返回 (已过时间比例, 预计到期用量%)；太早或快重置时返回 None。"""
+def pace_projection(w: dict, total_sec: int, now=None, *, include_near_reset=False):
+    """返回 (实际已过时间比例, 按应达进度推算的到期用量%)。"""
     if not w or w.get("pct") is None or not w.get("reset_at"):
         return None
-    remaining = max(0.0, w["reset_at"] - time.time())
+    now = time.time() if now is None else now
+    remaining = max(0.0, w["reset_at"] - now)
     elapsed   = max(0.0, total_sec - remaining)
     if elapsed < total_sec * 0.05:   # < 5% elapsed — too early to judge
         return None
-    if remaining < total_sec * 0.03:  # 窗口快重置了，此刻的节奏判断没意义
+    if not include_near_reset and remaining < total_sec * 0.03:
         return None
-    frac = elapsed / total_sec
-    return frac, float(w["pct"]) / frac
+    return elapsed / total_sec, float(w["pct"]) / schedule_fraction(w["reset_at"], total_sec, now)
 
 def pace_line(w: dict, total_sec: int) -> str:
-    """Return a pace-assessment line for a rate-limited usage window.
-
-    Compares actual usage against how much should have been used given elapsed
-    time, then projects what the final usage will be at the current rate.
-    """
+    """显示实际经过的时间和按额度计划推算的到期用量。"""
     if w and w.get("pct") is not None and w.get("reset_at") and float(w["pct"]) >= EXHAUSTED_PCT:
         elapsed = max(0.0, total_sec - max(0.0, w["reset_at"] - time.time()))
         return f"       ⛔ 已用完  已过{elapsed / total_sec * 100:.0f}%时间，等待重置"
@@ -1278,9 +1322,9 @@ def sub_status(data, now=None, hist=None):
             or _fh_runs_out(fh, hist, HIST_KEY_BY_WINDOW.get((prov, fkey)), now)))
         if wk.get("reset_at"):
             st["reset_in"] = max(0.0, wk["reset_at"] - now)
-            elapsed = 7 * 24 * 3600 - st["reset_in"]
-            if elapsed >= 7 * 24 * 3600 * 0.05:    # 和 pace_projection 同一门槛，但快重置时照样推算
-                st["proj"] = pct + pct / elapsed * st["reset_in"]
+            projection = pace_projection(wk, 7 * 24 * 3600, now, include_near_reset=True)
+            if projection:
+                st["proj"] = projection[1]
         proj = st["proj"]
         if pct >= EXHAUSTED_PCT:
             st["kind"] = "out"
@@ -1406,6 +1450,8 @@ def render_all(ds, cx, cl, gr, prev_snap, today_bl: dict, hist=None, codex_remot
             if item.get("plan"): lines.append(f"     plan        {item['plan']}")
             lines.append(f"     5h used     {window_pct_bar(item.get('five_hour')) if item.get('five_hour') else '— (当前套餐无 5h 窗口)'}")
             lines.append(f"     7d used     {window_pct_bar(item.get('weekly')) if item.get('weekly') else '— (当前套餐无 7d 窗口)'}")
+            d = today_target_line(item.get("weekly"))
+            if d: lines.append(d)
             p = pace_line(item.get("weekly") or {}, 7 * 24 * 3600)
             if p: lines.append(p)
         lines.append("")
@@ -1504,6 +1550,8 @@ def _print_codex_remote_compact(item):
         left = fmt_countdown(w["reset_at"] - time.time() if w.get("reset_at") else 0)
         p = pace_line(w, total)
         pace = (" " + p.strip()) if p else ""
+        if key == "weekly" and (target := today_target_line(w)):
+            pace += " " + " ".join(target.split())
         parts.append(f"{lbl}: {w['pct']}% ({left}){pace}")
     if not has_window:
         parts.append("✓ online")
@@ -1738,7 +1786,7 @@ def claude_pet_mood(cl, hist, pet_state, now=None, data=None):
     if not cl or "error" in cl:
         return "idle", None
     wk, fh = cl.get("weekly") or {}, cl.get("five_hour") or {}
-    proj   = pace_projection(wk, 7 * 24 * 3600)
+    proj   = pace_projection(wk, 7 * 24 * 3600, now)
     fh_pct = fh.get("pct")
     pct    = wk.get("pct")
     stats  = sub_status(data, now, hist) if data else []
@@ -5315,6 +5363,8 @@ def subscription_lines(data):
                     total = quota["initial_budget"]
                     amount = f" ({quota['currency']} {total * remaining / 100:.2f} / {total:.2f})"
                 lines.append(f"     {label}  剩余 {remaining:.1f}%{amount}  ·  已用 {window_pct_bar(quota)}")
+                if window == "weekly" and (target := today_target_line(quota)):
+                    lines.append(target)
             elif provider == "mistral" and not (item.get("error") or item.get("status")):
                 lines.append(f"     {label}  —")
         lines.append("")
